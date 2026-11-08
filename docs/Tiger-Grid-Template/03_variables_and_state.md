@@ -83,7 +83,8 @@
 | `网格止盈` | `martin_grid_profit` | 网格仓需盈利多少才允许减仓 |
 | `亏损平仓人工审批` | `loss_close_need_manual` | 亏损平仓人工审批开关（人工作业层控制参数） |
 
-> 说明：ATR 动态止盈止损的 4 个参数（`enable_atr_stop_loss/profit`、`atr_loss_period/multiple`）**只在订单审核状态字典**（`_build_confirm_status_dict`，AI 审核下单时可见）中上报，**分析状态字典**（`_build_status_dict`，定时分析时可见）中不上报；`martin_sub_base_part`、`allow_price_high`、`first_allow_price_min/max` 等不在任何状态字典中上报，若 AI 上报数据中缺失属正常。
+> 说明：ATR 动态止盈止损的 4 个参数（`enable_atr_stop_loss/profit`、`atr_loss_period/multiple`）**只在订单审核状态字典**（`_build_confirm_status_dict`，AI 审核下单时可见）中上报，**分析状态字典**（`_build_status_dict`，定时分析时可见）中不上报；`martin_sub_base_part` 等不在任何状态字典中上报，若 AI 上报数据中缺失属正常。
+> 加仓限价两项（`是否限制加仓限价` / `加仓限价价格`）**已同时上报**：分析状态字典与订单审核字典都有当前生效值，AI 每轮可据此判断"是否与上轮不同"，不需要凭记忆推算。
 > 不同策略可能向状态字典追加各自的自定义字段，智能体遇到未知字段时当作参考信息处理即可。
 
 > **快照特性：** 输出是调用时刻的快照，不是实时流。AI 应基于快照分析，不考虑调用期间的微小价格变化。

@@ -34,16 +34,14 @@ set_target_pos(target_pos, ..., manual=False)
   ├── 4. 近期 pending 去重：180 秒内上一次 pending 目标与本次相同 → 跳过
   ├── 5. 人工作业层介入：loss_close_need_manual=True（人工设置）且亏损且 target_pos=0 → 拒绝
   │      （人工作业层控制参数，智能体不可设置；manual=True 人工操作不受此步约束）
-  ├── 6. 首仓价格区间（仅 pos=0，按方向单向检查）：
-  │      开多：价格 > 首仓最高价 → 拒绝；开空：价格 < 首仓最低价 → 拒绝
-  ├── 7. 禁止追高/追低（仅持仓时有效）：
-  │      持多仓且价格 ≥ 红线 → 拒绝加仓；持空仓且价格 ≤ 红线 → 拒绝加仓
-  │      （减仓/平仓不拦截；空仓开仓不检查）
-  ├── 8. 平仓冷却期 ⚠️：close_cooldown_hours>0（默认 48）且空仓且开新仓
+  ├── 6. 加仓限价（仅"增加买入方向敞口"：开仓/同向加仓/反手，按方向单向检查）：
+  │      开多：现价 > 加仓限价价格 → 拒绝；开空：现价 < 加仓限价价格 → 拒绝
+  │      （减仓/平仓永不受限；通过后限价并入滑点闸门 target_allow_price，价格继续跑则撤单）
+  ├── 7. 平仓冷却期 ⚠️：close_cooldown_hours>0（默认 48）且空仓且开新仓
   │      且距上次平仓未超冷却期且与上次平仓同方向 → 拒绝（反方向开仓不拦截）
-  ├── 9. AI 拒绝冷却：相同调仓（同持仓→同目标）5 分钟内被 AI 审核拒绝过 → 忽略
-  ├── 10. AI 审核：enable_openclaw_confirm_target_pos=True（且 manual=False）
-  │      → 提交 AI 审核，同意后执行 do_set_target_pos()；拒绝则进入第 9 步冷却
+  ├── 8. AI 拒绝冷却：相同调仓（同持仓→同目标）5 分钟内被 AI 审核拒绝过 → 忽略
+  ├── 9. AI 审核：enable_openclaw_confirm_target_pos=True（且 manual=False）
+  │      → 提交 AI 审核，同意后执行 do_set_target_pos()；拒绝则进入第 8 步冷却
   └── 通过 → do_set_target_pos()
               记录 target_pos、起始时间、允许滑点（默认按当前价 ±0.5%）
               trade() 在下个 tick/bar 中实际下单（超时/超滑点则放弃调仓）

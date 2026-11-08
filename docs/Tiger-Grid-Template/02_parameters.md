@@ -90,24 +90,20 @@
 
 | 参数名 | 标准名 | 类型 | 默认值 | 可改性 | 说明 |
 |:--|:--|:--|:--:|:--|:--|
-| `enable_first_allow_prices` | `是否限制首仓价格区间` | bool | False | AI/MCP | 首仓价格限制开关（仅空仓开仓时检查） |
-| `first_allow_price_min` | `首仓最低价` | float | 0.0 | AI/MCP | 首仓价格区间下限（AI 当轮分析基于支撑/压力推导，MCP/人工可覆盖） |
-| `first_allow_price_max` | `首仓最高价` | float | 0.0 | AI/MCP | 首仓价格区间上限（AI 当轮分析基于支撑/压力推导，MCP/人工可覆盖） |
-| `enable_allow_price_high` | `是否禁止追高` | bool | False | AI/MCP | 禁止追高/追低开关（仅持仓时加仓有效，见下方说明） |
-| `allow_price_high` | `禁止追高价格红线` | float | 0.0 | AI/MCP | 禁止追高/追低价格红线（AI 当轮分析基于 MA50/RR 推导，MCP/人工可覆盖） |
+| `enable_add_limit` | `是否限制加仓限价` | bool | False | AI/MCP | 加仓限价开关（仅在增加买入方向敞口时检查） |
+| `add_limit_price` | `加仓限价价格` | float | 0.0 | AI/MCP | 加仓限价价格：多头=最高允许买入价，空头=最低允许卖出价；0=未设置（AI 当轮分析基于支撑/压力推导，MCP/人工可覆盖） |
 
-> **首仓价格区间：按开仓方向单向检查（原理）**
+> **加仓限价：按开仓方向单向检查（原理）**
 > 代码不要求同时满足上下限，而是按方向各查一边：
-> - **开多仓**（目标 > 0）：只检查当前价 ≤ `first_allow_price_max`，即"超过此价不追买"；下限不参与判断；
-> - **开空仓**（目标 < 0）：只检查当前价 ≥ `first_allow_price_min`，即"低于此价不追卖"；上限不参与判断。
+> - **开多仓**（目标 > 0）：只检查当前价 ≤ `add_limit_price`，即"超过此价不追买"；下限不参与判断；
+> - **开空仓**（目标 < 0）：只检查当前价 ≥ `add_limit_price`，即"低于此价不追卖"；上限不参与判断。
 >
-> 因此实际使用时只需按方向设置单边：做多时把 `first_allow_price_max` 设为"不高于某价才买"的红线；做空时把 `first_allow_price_min` 设为"不低于某价才卖"的红线。
+> 因此实际使用时只需按方向设置单边：做多时把 `add_limit_price` 设为"不高于某价才买"的红线；做空时把 `add_limit_price` 设为"不低于某价才卖"的红线。
 
-> **禁止追高/追低：只在持仓时有效（原理）**
-> `enable_allow_price_high` 只约束**持仓状态下的加仓**，减仓/平仓不受拦截，空仓开仓也不触发：
-> - 持多仓且当前价 ≥ 红线 → 拒绝加仓；
-> - 持空仓且当前价 ≤ 红线 → 拒绝加仓；
-> - 空仓（pos=0）时本检查不生效，首仓开仓的价格保护请用首仓价格区间或策略内置逻辑。
+> **禁止追高/追低：2026-11-07 已退役**
+> 原 `enable_allow_price_high` / `allow_price_high` 及 AI 报告字段「是否禁止追高」「禁止追高价格」已整体移除
+> （与 `enable_martin_add_profit` 语义重复，历史数据从未在持仓期生效）。持仓期想禁止顺势加仓，关 `是否允许盈利时网格加仓`；
+> 想限制开仓价格，用加仓限价。
 
 ---
 
@@ -165,7 +161,7 @@
 | **网格加仓** | `enable_martin_add_loss`, `enable_martin_add_profit`, `martin_grid_distance`, `martin_add_count` | [`06_grid_martin.md`](06_grid_martin.md) |
 | **网格减仓** | `enable_martin_sub_base`, `enable_martin_sub`, `martin_grid_profit`, `martin_sub_base_part` | [`06_grid_martin.md`](06_grid_martin.md) |
 | **网格开仓** | `enable_martin_add_open`, `base_direction` | [`06_grid_martin.md`](06_grid_martin.md) |
-| **价格保护** | `enable_first_allow_prices`, `enable_allow_price_high` | [`07_trade_control.md`](07_trade_control.md) |
+| **价格保护** | `enable_add_limit` | [`07_trade_control.md`](07_trade_control.md) |
 | **人工作业层控制** | `loss_close_need_manual`, `enable_openclaw_analysis`, `openclaw_main_interval`, `enable_openclaw_confirm_target_pos` | 本文七 |
 
 ### 给智能体的要点
