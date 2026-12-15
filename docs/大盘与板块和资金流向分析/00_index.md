@@ -35,6 +35,29 @@ python scripts/get_market_data.py --market crypto --batch crypto-all --output js
 > # 非农/CPI/FOMC/央行利率等全部经济事件
 > python scripts/get_market_data.py --fetch-url calendar --output json
 > ```
+>
+> **🔴 日线 K 线序列（`--bars`，2026-11-29 新增）**——算多窗口变化率(d1/d3/d5/d10/d20)、
+> 20 日高低与回撤(off_hi20)、量能比 vol5/vol20 时**必须用它**：
+> ```bash
+> # 单标的列表 / 与预设批次组合 / 历史回放
+> python scripts/get_market_data.py --bars SPY,QQQ,^TNX --period 4mo --out tests/bars.json
+> python scripts/get_market_data.py --market us_stocks --batch us-all --bars BRK.B --period 4mo --out tests/bars.json
+> python scripts/get_market_data.py --bars SPY,BRK.B --period 3mo --end 2025-06-30 --out tests/bars.json
+> ```
+> 每个 ticker 返回 `bars[]`（逐日 OHLCV）+ 已算好的 `px/date/d1/d3/d5/d10/d20/hi20/lo20/`
+> `off_hi20/hi_period/lo_period/vol5v20/vol_last`，直接引用即可，不必自己遍历算。
+>
+> **禁止绕过脚本取 Yahoo 行情**（临时脚本同样适用）：不得写 `yf.download(...)`、
+> `yf.Ticker(t).history(...)`、`yf.Ticker(t).info`、`yf.Ticker(t).options` 或裸
+> `requests`/`curl_cffi` 直连 Yahoo。绕过 = 同时丢掉代理闸 + 缓存 + 速率闸：本机出口 IP
+> 已被 Yahoo 风控（原生路径实测 9/9 全 `YFRateLimitError`、裸连 403），走脚本的 socks5h 代理
+> 通道才通。2026-11-29 一次大盘分析里，临时脚本 `yf.download(37 只, threads=True)` 37 只全灭，
+> 改写走脚本通道后全部取到。确需 DataFrame 时用
+> `from get_market_data import get_history_dataframe`（内部已含代理 + 缓存 + 速率闸）。
+>
+> **无成交量序列**（`^TNX`、`DX-Y.NYB`、`^VIX` 等指数族）：`vol5v20=null`、`bars[].volume=null`，
+> 并带 `volume_note` 提示。**不得自行 `sum(volumes)/len(volumes)`**——该字段在 Yahoo 整列为 0，
+> 自己除会 `float division by zero`（2026-11-29 大盘报告 `采集脚本失败项` 实录）。
 
 ### 第 2 步：执行分析
 
@@ -59,6 +82,7 @@ python scripts/get_market_data.py --market crypto --batch crypto-all --output js
 | 工具 | 用途 | 文档 |
 |------|------|------|
 | `get_market_data.py` | 获取结构化价格数据（含均线、52周百分位） | 见上方示例 |
+| `get_market_data.py --bars` | **逐日 K 线序列 + 多窗口变化率 + 量能比**（做趋势/量能/回撤分析的唯一合法取 bar 入口） | 见上方「日线 K 线序列」 |
 | `cta_report_get`（vnpy_mcp） | 读取分析报告（量化系统自动保存） | [vnpy_mcp.md](../vnpy_mcp.md) |
 
 ---

@@ -16,6 +16,7 @@ get_market_data.py 功能测试脚本
 import sys
 import os
 import json
+import re
 import time
 import traceback
 
@@ -109,6 +110,126 @@ def test_calc_atr():
     atr_short = gmd.calc_atr(df_short)
     assert atr_short == 0.0, f"数据不足应返回 0.0，得到 {atr_short}"
     report("数据不足返回 0.0", "PASS")
+
+
+def test_sig_round_micro_prices():
+    """超低价品种的取整不能把真值抹成 0（PEPE/BONK 类，2026-11-28 修）。
+
+    旧实现 `round(atr, 4)` / `round(change, 2)` 对 1e-6 量级品种是毁灭性的：
+    PEPE ATR 真值 4.03e-07（占价 11.5%）被抹成 0.0、日变化 5e-07 被抹成 0.0，
+    而文档 Step 2/5 的整个 Meme 篮子都靠这些值。同时常规量级必须**逐位不变**
+    （BTC ATR 3316.3527 不能被扩位或截位），否则改动会波及美股全部输出。
+    """
+    print("\n--- _sig_round（超低价品种取整）---")
+    # |x| >= 1 的常规量级：与旧 round(x, 4) 逐位一致（美股指数/股价/BTC 等全部输出不受影响）
+    for x in (3316.352712, 123.456789, 24.5599994, 76.595, 103.984001, 1.0):
+        got = gmd._sig_round(x, sig=4, min_decimals=4)
+        assert got == round(x, 4), f"|x|>=1 应逐位不变: {x} → {got} != {round(x,4)}"
+    report("|x|>=1 与 round(x,4) 逐位一致", "PASS")
+
+    # 小于 1 但旧实现仍有 ≥4 位有效数字的：也不变
+    for x in (0.0012, 0.0025, 0.01):
+        got = gmd._sig_round(x, sig=4, min_decimals=4)
+        assert got == round(x, 4), f"4 位有效应保持不变: {x} → {got} != {round(x,4)}"
+    report("旧实现已有 4 位有效的数保持不变", "PASS")
+
+    # 旧实现把有效数字截到 <4 位的小数：新实现扩位（这是修 ATR 的机制本身）
+    assert gmd._sig_round(0.051711, sig=4, min_decimals=4) == 0.05171, \
+        f"应扩到 4 位有效: {gmd._sig_round(0.051711, 4, 4)}"
+    report("旧实现只剩 3 位有效的 0.051711 → 0.05171（扩位）", "PASS")
+
+    # 常规量级 change：与旧 round(x, 2) 逐位一致（美股价格变化字段不受影响）
+    for x in (802.33, -597.6712, 24.56, 1.5):
+        got = gmd._sig_round(x, sig=4, min_decimals=2)
+        assert got == round(x, 2), f"|x|>=1 的 change 应不变: {x} → {got} != {round(x,2)}"
+    report("change：|x|>=1 与 round(x,2) 逐位一致", "PASS")
+
+    # 超低价：必须保住有效数字，不得归零
+    assert gmd._sig_round(4.034e-07, sig=4, min_decimals=4) == 4.034e-07, \
+        f"PEPE ATR 被抹零: {gmd._sig_round(4.034e-07, 4, 4)}"
+    assert gmd._sig_round(8.661e-08, sig=4, min_decimals=4) == 8.661e-08, "BONK ATR 被抹零"
+    assert gmd._sig_round(5e-07, sig=4, min_decimals=2) == 5e-07, "PEPE change 被抹零"
+    # sub-dollar 币（SUI/CRV/FET）的 change 旧实现 round(x,2) 会归零，新实现保住
+    assert gmd._sig_round(0.003603, sig=4, min_decimals=2) == 0.003603, \
+        f"sub-dollar 币 change 被抹零: {gmd._sig_round(0.003603, 4, 2)}"
+    report("sub-cent / sub-dollar 品种保住有效数字（不归零）", "PASS")
+
+    # 端到端：ATR 用微价数据必须 > 0
+    import pandas as pd
+    n = 30
+    df_micro = pd.DataFrame({
+        "High":  [3.5e-06 + (i % 3) * 5e-07 for i in range(n)],
+        "Low":   [3.0e-06 + (i % 3) * 4e-07 for i in range(n)],
+        "Close": [3.2e-06 + (i % 3) * 4.5e-07 for i in range(n)],
+    })
+    atr_micro = gmd.calc_atr(df_micro)
+    assert atr_micro > 0, f"微价 ATR 不应为 0，得到 {atr_micro}"
+    assert atr_micro < 1e-4, f"微价 ATR 数量级应仍很小，得到 {atr_micro}"
+    report(f"微价数据 ATR={atr_micro}（旧实现此处为 0.0）", "PASS")
+
+    # 边界
+    assert gmd._sig_round(0, 4, 4) == 0.0, "0 应保持 0"
+    assert gmd._sig_round(None, 4, 4) is None, "None 应保持 None"
+    report("0 / None 边界不变", "PASS")
+
+
+def test_norm_event_date():
+    """日历日期解析：必须覆盖上游全部真实格式（2026-11-28 修）。
+
+    上游 ForexFactory 在日期前加了星期（'Fri Nov 27'），旧正则只认 'Sep10' →
+    实测 82 条里 53 条解析失败，这些条目被排序扔到列表末尾，任何"未来 N 天"
+    窗口都筛不到它们（Core PCE / Prelim GDP / AUD CPI 等高影响事件全漏）。
+    本测试把"上游格式即契约"钉成断言：再加新格式必须同步改解析器。
+    """
+    print("\n--- _norm_event_date（日历日期归一化）---")
+    fixed_cases = {
+        "2026-12-04": "2026-12-04",                      # FRED / 源2 ISO
+        "2026-12-04T07:30:00-05:00": "2026-12-04",       # 源2 带时区
+        "September 09, 2026": "2026-09-09",              # FRED 全称带年份
+    }
+    # 无年份形式：必须解析成 ISO，年份按今天推断（ForexFactory 是"本周+下周"滚动窗口）
+    inferred_cases = [
+        "Dec04", "Dec4", "Sep10",                        # FF HTML 旧格式
+        "Fri Nov 27", "Sat Nov 28", "Mon Nov 23", "Sun Nov 22",  # FF HTML 带星期（关键新增）
+        "April 17-18*", "October 16-17*", "May 15-16*",  # Fed 会议双日 + 星号（取首日）
+        "Dec31", "Jan02",                                # 跨年周
+    ]
+    none_cases = ["", "N/A", "n/a"]                      # 上游确实没有日期
+    try:
+        import datetime
+        today = datetime.date.today()
+        bad = []
+        for raw, want in fixed_cases.items():
+            got = gmd._norm_event_date(raw)
+            if got != want:
+                bad.append(f"{raw!r} → {got!r}（应 {want!r}）")
+        for raw in inferred_cases:
+            got = gmd._norm_event_date(raw)
+            if not (got and re.match(r"^\d{4}-\d{2}-\d{2}$", got)):
+                bad.append(f"{raw!r} → {got!r}（应解析为 ISO）")
+            elif abs(int(got[:4]) - today.year) > 1:
+                bad.append(f"{raw!r} → {got!r}（年份推断异常，今天 {today}）")
+        for raw in none_cases:
+            got = gmd._norm_event_date(raw)
+            if got is not None:
+                bad.append(f"{raw!r} → {got!r}（应为 None）")
+        assert not bad, "解析失败: " + "; ".join(bad)
+        report(f"{len(fixed_cases) + len(inferred_cases) + len(none_cases)} 种真实格式全部正确归一化", "PASS")
+
+        # 星期前缀是这次的核心：单独断言，防再次回退
+        for raw in ("Fri Nov 27", "Sat Nov 28"):
+            got = gmd._norm_event_date(raw)
+            assert got and got[5:7] == "11", f"带星期前缀解析错: {raw} → {got}"
+        report("带星期前缀（上游 2026-11 起的新格式）可解析", "PASS")
+
+        # 跨年推断：12 月看到 Jan02 应归明年，看到 Dec31 应归今年
+        assert gmd._norm_event_date("Dec31")[:4] == str(today.year), "Dec31 年份错"
+        assert gmd._norm_event_date("Jan02")[:4] in (str(today.year), str(today.year + 1)), "Jan02 年份错"
+        report("跨年周年份推断合理", "PASS")
+    except AssertionError as e:
+        report("_norm_event_date", "FAIL", str(e)[:200])
+    except Exception as e:
+        report("_norm_event_date", "FAIL", f"{type(e).__name__}: {str(e)[:120]}")
 
 
 def test_calc_cci():
@@ -1158,6 +1279,8 @@ def run_all():
     test_safe_float()
     test_calc_52w_percentile()
     test_calc_atr()
+    test_sig_round_micro_prices()
+    test_norm_event_date()
     test_calc_cci()
     test_find_support_resistance()
     test_calc_price_percentile()
@@ -1209,6 +1332,8 @@ def run_quick():
     test_safe_float()
     test_calc_52w_percentile()
     test_calc_atr()
+    test_sig_round_micro_prices()
+    test_norm_event_date()
     test_calc_cci()
     test_find_support_resistance()
     test_calc_price_percentile()

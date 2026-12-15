@@ -64,6 +64,7 @@ from bs4 import BeautifulSoup
 import numpy as np
 import random
 import pickle
+import threading
 import pandas as pd
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -105,6 +106,14 @@ _HISTORY_CACHE_TTL = 1800  # 30 分钟
 
 # 历史模式（--end）不可变窗口缓存目录（与 live 缓存物理隔离）
 _HISTORY_CACHE_DIR_ASOF = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".yf_history_cache_asof")
+
+# 批量取数的全局速率闸（2026-11-28）：任意两次 Yahoo 取数起始时刻的最小间隔。
+# 0.3s 取自旧实现的**实测**请求密度（crypto-all 20 ticker / 网络活跃窗口 6.4s
+# ≈ 0.32s per ticker），不是拍脑袋的保守值——旧 sleep 在主线程收集循环里，
+# 从未真正约束过请求节奏，详见 _throttle_yahoo_request 的说明。
+_BATCH_MIN_INTERVAL = float(os.environ.get("YF_BATCH_MIN_INTERVAL", "0.3"))
+_batch_throttle_lock = threading.Lock()
+_batch_last_request_at = [0.0]
 
 # 期权链缓存（2026-10-18 新增；期权报价变动快，TTL 与 live K 线同档 30 分钟）
 _OPTIONS_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".yf_options_cache")
@@ -330,6 +339,70 @@ _YAHOO_UA = (
 _YAHOO_HOSTS = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]
 
 
+# ---- Yahoo 符号候选（2026-11-29 新增，修 BRK.B 类股系统性取不到数） ----
+# 背景（本机实测取证）：Yahoo 的 chart / quoteSummary / options API 对**带点号的
+# 美股多类股**只认破折号写法：
+#     chart/BRK.B -> HTTP 404 Not Found（"symbol may be delisted"）
+#     chart/BRK-B -> HTTP 200，251 行
+#     BF.B / STZ.B / RDS.A 同样 404；BRK-B / BF-B / STZ-B 全部 200
+# 而 A股 / 港股 / 指数后缀**必须保留点号**，改成破折号反而 404：
+#     600519.SS 200 / 600519-SS 404 ；0700.HK 200 / 0700-HK 404 ；DX-Y.NYB 200
+# 因此规则收窄为：**仅当最后一个点号段是单个字母（A/B/C 类股标记）时**，
+# 额外把该点替换成破折号作为候选；两个候选都失败才算失败。
+# 🔴 红线：绝不允许"去掉后缀"（BRK.B → BRK 会**静默取到 A 类股**，
+#    价格差 ~2000 倍、市值与所有比率全错，且不会报任何错）。
+_YAHOO_CLS_SUFFIX = re.compile(r"^(?P<root>[A-Za-z0-9^.\-]+=?)\.(?P<cls>[A-Za-z])$")
+
+
+def _yahoo_symbol_candidates(sym: str) -> list:
+    """返回按顺序尝试的 Yahoo path 符号（去重）。带单字母类别后缀者追加破折号变体。"""
+    s = str(sym).strip()
+    out = [s]
+    m = _YAHOO_CLS_SUFFIX.match(s)
+    if m:
+        alt = f"{m.group('root')}-{m.group('cls')}"
+        if alt not in out:
+            out.append(alt)
+    return out
+
+
+def _is_rate_limited(err) -> bool:
+    """判定异常/错误文本是否为 Yahoo 限流。
+
+    修 2026-11-29 取证发现的判据缺陷：旧代码只认 `"429" in str(e)`，但
+    yfinance 的 YFRateLimitError 文案是固定的
+    "Too Many Requests. Rate limited. Try after a while."（**不含 429**），
+    只有代理路径的 `RuntimeError: 走代理获取 X 失败: HTTP 429` 才含 ——
+    结果被原生路径限流时只走 1s/2s 短退避，拿不到为限流设计的 5/10/20s。
+    """
+    if err is None:
+        return False
+    if type(err).__name__ == "YFRateLimitError":
+        return True
+    t = str(err)
+    return ("429" in t) or ("Rate limited" in t) or ("Too Many Requests" in t) \
+        or ("YFRateLimitError" in t)
+
+
+# ---- 代理层失败留痕（2026-11-29，修"错误掩盖"） ----
+# get_history_dataframe 里代理失败会被 `except Exception: pass` 吞掉以便回落
+# yfinance。吞掉之后，产物里只剩原生通道的错误文案（本机 IP 已被 Yahoo 风控，
+# 几乎总是 "Too Many Requests. Rate limited"），与真实首因（符号 404、超时、
+# crumb 失败）完全脱节 —— 2026-11-29 排查 BRK.B 时，记录写的是限流、真因是
+# chart/BRK.B 返回 HTTP 404。这里把首因留痕，由 get_ticker_data 拼进最终
+# error 字段，让报告与失败项能正确归因。
+_proxy_failure_notes = {}
+
+
+def _note_proxy_failure(ticker, period, end, err):
+    _proxy_failure_notes[(str(ticker), period, end)] = f"{type(err).__name__}: {str(err)[:180]}"
+
+
+def _proxy_failure_note(ticker, period, end):
+    n = _proxy_failure_notes.pop((str(ticker), period, end), None)
+    return f"（代理通道先失败：{n}）" if n else ""
+
+
 # 周期 → chart API range 参数映射
 def _period_to_range(period: str) -> str:
     """把 yfinance 的 period 参数映射为 Yahoo chart API 的 range 参数"""
@@ -398,10 +471,31 @@ def _is_socks_proxy_available() -> bool:
     return available
 
 
+# 代理取数的浏览器指纹与超时上限
+#   impersonate: curl_cffi 的 TLS/JA3 指纹伪装。不设指纹时 FRED 会拒绝
+#     （HTTP/2 直接 stream reset = curl 92；HTTP/1.1 挂到超时），2026-11-28
+#     实测 9 个 FRED 序列在裸指纹下 9×2 通道×20s ≈ 300s 全部白烧、零产出。
+#     加指纹后同一批 9 序列 10s 全部取到，Yahoo crumb/chart 无回归。
+_IMPERSONATE = os.environ.get("YF_IMPERSONATE", "chrome")
+#   单次代理取数的超时上限（秒）：调用方传入的 timeout 会被夹到该值，
+#   防止单个卡死的站点耗尽整轮 shell 预算。实测成功取数 0.3~3s，12s 足够宽裕。
+_PROXY_TIMEOUT_MAX = float(os.environ.get("YF_PROXY_TIMEOUT_MAX", "12"))
+
+
+def _clamp_timeout(timeout, default: float = 12.0) -> float:
+    """把调用方请求的超时夹到 _PROXY_TIMEOUT_MAX，避免无界等待。"""
+    try:
+        t = default if timeout is None else float(timeout)
+    except (TypeError, ValueError):
+        t = default
+    return max(1.0, min(t, _PROXY_TIMEOUT_MAX))
+
+
 def _make_proxy_cfr_session():
-    """构造走 socks5h 代理的 curl_cffi Session"""
+    """构造走 socks5h 代理的 curl_cffi Session（带浏览器指纹，见 _IMPERSONATE）"""
     proxy_url = f"socks5h://{_SOCKS5_ADDR}"
-    return cfr.Session(proxies={"http": proxy_url, "https": proxy_url}, timeout=15)
+    return cfr.Session(proxies={"http": proxy_url, "https": proxy_url},
+                       timeout=_clamp_timeout(15), impersonate=_IMPERSONATE)
 
 
 def _get_proxy_session_with_crumb():
@@ -418,9 +512,10 @@ def _get_proxy_session_with_crumb():
     crumb = None
     try:
         # 1. 访问 fc.yahoo.com 拿 A3 cookie
-        session.get("https://fc.yahoo.com", timeout=15)
+        session.get("https://fc.yahoo.com", timeout=_clamp_timeout(15))
         # 2. 带 cookie 拿 crumb
-        r = session.get("https://query1.finance.yahoo.com/v1/test/getcrumb", timeout=15)
+        r = session.get("https://query1.finance.yahoo.com/v1/test/getcrumb",
+                        timeout=_clamp_timeout(15))
         if r.status_code == 200 and r.text.strip():
             crumb = r.text.strip()
     except Exception:
@@ -448,7 +543,7 @@ def _fetch_proxy_json(url: str, params: dict = None) -> dict:
         else:
             params = dict(params)
         params["crumb"] = crumb
-        resp = session.get(url, params=params, timeout=20)
+        resp = session.get(url, params=params, timeout=_clamp_timeout(20))
         if resp.status_code != 200:
             return None
         return resp.json()
@@ -460,6 +555,8 @@ def _fetch_proxy_text(url: str, headers: dict = None, timeout: int = 20) -> str:
     """
     走 socks5h 代理的通用 GET（返回文本）。
     失败返回 None。
+    超时被夹到 _PROXY_TIMEOUT_MAX（默认 12s）：调用方常传 timeout=20，
+    站点卡死时 20s×多序列会耗尽整轮 shell 预算，实测成功取数 0.3~3s。
     """
     if not (_HAS_CURL_CFFI and _is_socks_proxy_available()):
         return None
@@ -469,7 +566,7 @@ def _fetch_proxy_text(url: str, headers: dict = None, timeout: int = 20) -> str:
             session.headers.update(headers)
         else:
             session.headers.setdefault("User-Agent", _YAHOO_UA)
-        resp = session.get(url, timeout=timeout)
+        resp = session.get(url, timeout=_clamp_timeout(timeout))
         if resp.status_code != 200:
             return None
         return resp.text
@@ -499,56 +596,66 @@ def _fetch_chart_via_proxy(ticker: str, period: str, end: str = None,
     if adj:
         params["includeAdjustedClose"] = "true"
     last_err = None
-    for host in _YAHOO_HOSTS:
-        url = f"https://{host}/v8/finance/chart/{ticker}"
-        try:
-            session = _make_proxy_cfr_session()
-            resp = session.get(
-                url,
-                params=params,
-                headers={"User-Agent": _YAHOO_UA},
-            )
-            if resp.status_code != 200:
-                last_err = f"HTTP {resp.status_code}"
+    ok_sym = None
+    for sym in _yahoo_symbol_candidates(ticker):
+        for host in _YAHOO_HOSTS:
+            url = f"https://{host}/v8/finance/chart/{sym}"
+            try:
+                session = _make_proxy_cfr_session()
+                resp = session.get(
+                    url,
+                    params=params,
+                    headers={"User-Agent": _YAHOO_UA},
+                )
+                if resp.status_code != 200:
+                    last_err = f"{sym} HTTP {resp.status_code}"
+                    continue
+                data = resp.json()
+                result = (data.get("chart") or {}).get("result")
+                if not result:
+                    last_err = f"{sym} 无 result"
+                    continue
+                result = result[0]
+                ts = result.get("timestamp") or []
+                quote = (result.get("indicators") or {}).get("quote") or [{}]
+                quote = quote[0] if quote else {}
+                if not ts:
+                    last_err = f"{sym} 无时间戳"
+                    continue
+                rows = {
+                    "Date": pd.to_datetime(ts, unit="s"),
+                    "Open": quote.get("open"),
+                    "High": quote.get("high"),
+                    "Low": quote.get("low"),
+                    "Close": quote.get("close"),
+                    "Volume": quote.get("volume"),
+                }
+                if adj:
+                    adjblk = (result.get("indicators") or {}).get("adjclose") or [{}]
+                    rows["Adj Close"] = adjblk[0].get("adjclose") if adjblk else None
+                df = pd.DataFrame(rows).set_index("Date")
+                # 去掉全 NaN / 无收盘价的行（非交易日或停牌）
+                df = df.dropna(subset=["Close"])
+                if adj and "Adj Close" in df.columns:
+                    # adj_close 与现有列同行对齐；adjclose 缺失行保留 NaN，不影响现有列
+                    df["adj_close"] = df["Adj Close"]
+                    df = df.drop(columns=["Adj Close"])
+                if df.empty:
+                    last_err = f"{sym} 数据为空"
+                    continue
+                ok_sym = sym
+                break
+            except Exception as e:
+                last_err = f"{sym} {type(e).__name__}: {e}"
                 continue
-            data = resp.json()
-            result = (data.get("chart") or {}).get("result")
-            if not result:
-                last_err = "无 result"
-                continue
-            result = result[0]
-            ts = result.get("timestamp") or []
-            quote = (result.get("indicators") or {}).get("quote") or [{}]
-            quote = quote[0] if quote else {}
-            if not ts:
-                last_err = "无时间戳"
-                continue
-            rows = {
-                "Date": pd.to_datetime(ts, unit="s"),
-                "Open": quote.get("open"),
-                "High": quote.get("high"),
-                "Low": quote.get("low"),
-                "Close": quote.get("close"),
-                "Volume": quote.get("volume"),
-            }
-            if adj:
-                adjblk = (result.get("indicators") or {}).get("adjclose") or [{}]
-                rows["Adj Close"] = adjblk[0].get("adjclose") if adjblk else None
-            df = pd.DataFrame(rows).set_index("Date")
-            # 去掉全 NaN / 无收盘价的行（非交易日或停牌）
-            df = df.dropna(subset=["Close"])
-            if adj and "Adj Close" in df.columns:
-                # adj_close 与现有列同行对齐；adjclose 缺失行保留 NaN，不影响现有列
-                df["adj_close"] = df["Adj Close"]
-                df = df.drop(columns=["Adj Close"])
-            if df.empty:
-                last_err = "数据为空"
-                continue
-            return df
-        except Exception as e:
-            last_err = f"{type(e).__name__}: {e}"
-            continue
-    raise RuntimeError(f"走代理获取 {ticker} 失败: {last_err}")
+        if ok_sym:
+            break
+    if not ok_sym:
+        raise RuntimeError(f"走代理获取 {ticker} 失败: {last_err}")
+    if ok_sym != str(ticker).strip():
+        # 符号被规范化命中（BRK.B → BRK-B）：把实际命中的写法带出去，便于审计
+        df.attrs["yahoo_symbol"] = ok_sym
+    return df
 
 
 def _load_history_cache(ticker: str, period: str):
@@ -662,8 +769,10 @@ def get_history_dataframe(ticker: str, period: str = "1y", session=None,
                     _save_asof_cache(ticker, period, end, df)
                     df.attrs["data_source"] = "proxy"
                 return df
-            except Exception:
-                pass  # 走代理失败，回落到 yfinance
+            except Exception as e:
+                # 走代理失败，回落到 yfinance；但首因必须留痕，否则最终 error 只剩
+                # 原生通道的限流文案，归因错误（见 _note_proxy_failure 说明）
+                _note_proxy_failure(ticker, period, end, e)
 
         end_dt = datetime.datetime.strptime(end, "%Y-%m-%d")
         start_str = (end_dt - datetime.timedelta(days=_period_to_days(period))).strftime("%Y-%m-%d")
@@ -696,8 +805,9 @@ def get_history_dataframe(ticker: str, period: str = "1y", session=None,
                 _save_history_cache(ticker, period, df)
                 df.attrs["data_source"] = "proxy"
             return df
-        except Exception:
-            pass  # 走代理失败，回落到 yfinance
+        except Exception as e:
+            # 走代理失败，回落到 yfinance；首因留痕（见历史模式分支同一说明）
+            _note_proxy_failure(ticker, period, end, e)
 
     # 3. 回落：yfinance 原生。yfinance 1.5.2 明确拒绝带缓存的会话
     #    （"Caching sessions (e.g. requests_cache) are not supported"），
@@ -721,6 +831,25 @@ def safe_float(v, default=None):
         return f
     except (ValueError, TypeError):
         return default
+
+
+def _sig_round(v, sig=4, min_decimals=4):
+    """取整到 `max(min_decimals, 保留 sig 位有效数字所需小数位)` —— **只加小数位，不减**。
+
+    为什么要它：固定 `round(x, 4)` 对超低价品种是毁灭性的——PEPE(3.5e-06) 的
+    ATR 真值 4.03e-07（占价 11.5%，完全合理）被 `round(x,4)` 直接抹成 **0.0**，
+    日变化量 5e-07 同样被 `round(x,2)` 抹成 0.0。受影响的是所有 sub-cent 品种
+    （PEPE / BONK / SHIB / 1000SATS …），正是加密文档 Step 2/5 的整个 Meme 篮子。
+
+    `min_decimals` 用来保住旧行为：ATR 传 4（原 `round(atr,4)`）、change 传 2
+    （原 `round(change,2)`），因此常规量级的输出**逐位不变**（BTC ATR 3316.3527
+    仍是 3316.3527），只有当数字小于 10^-min_decimals 量级时才自动扩位。
+    """
+    f = safe_float(v)
+    if f is None or f == 0:
+        return f if f is not None else v
+    need = sig - 1 - int(math.floor(math.log10(abs(f))))
+    return round(f, max(min_decimals, need))
 
 
 def calc_52w_percentile(current, low_52w, high_52w):
@@ -756,14 +885,21 @@ def _get_info_cached(ticker: str) -> dict:
     info = None
     # 优先：走 socks5h 代理 + crumb 调 quoteSummary（规避 yfinance info 429 风控）
     if _HAS_CURL_CFFI and _is_socks_proxy_available():
-        quote_summary = _fetch_proxy_json(
-            "https://query1.finance.yahoo.com/v10/finance/quoteSummary/" + ticker,
-            {"modules": "assetProfile,price,summaryDetail,financialData,defaultKeyStatistics"},
-        )
-        if quote_summary:
-            res = ((quote_summary.get("quoteSummary") or {}).get("result") or [None])[0]
-        else:
-            res = None
+        # 符号候选（BRK.B → BRK-B）：带点类别后缀在 quoteSummary 上只返回
+        # price/summaryDetail 两个模块（实测），做空/估值模块全缺 → 必须试破折号变体
+        res = None
+        for sym in _yahoo_symbol_candidates(ticker):
+            quote_summary = _fetch_proxy_json(
+                "https://query1.finance.yahoo.com/v10/finance/quoteSummary/" + sym,
+                {"modules": "assetProfile,price,summaryDetail,financialData,defaultKeyStatistics"},
+            )
+            cand = (((quote_summary or {}).get("quoteSummary") or {}).get("result") or [None])[0]
+            if cand and any(cand.get(m) for m in
+                            ("assetProfile", "defaultKeyStatistics", "financialData")):
+                res = cand
+                break
+            if res is None and cand:
+                res = cand  # 只有部分模块时留作兜底
         if res:
             info = {}
             sd = res.get("summaryDetail") or {}
@@ -841,17 +977,24 @@ def get_ticker_data(ticker: str, session: CachedSession = None,
     max_retries = max(1, int(_RUNTIME["retries"]))
     for attempt in range(max_retries):
         try:
-            stock = yf.Ticker(ticker)
             hist = get_history_dataframe(ticker, "1y", session=session, end=end, adj=adj)
             if hist.empty:
                 if attempt < max_retries - 1:
                     wait = (2 ** attempt) + random.uniform(0, 1)
                     time.sleep(wait)
                     continue
-                err = {"ticker": ticker, "error": "无数据", "as_of": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                # 空表时把代理通道首因带出来：BRK.B 这类带点后缀在代理侧是 404、
+                # 在 yfinance 侧是空表，只报"无数据"会掩盖符号问题
+                note = _proxy_failure_note(ticker, "1y", end)
+                _proxy_failure_notes.pop((str(ticker), "1y", end), None)
+                err = {"ticker": ticker,
+                       "error": ("无数据" + note),
+                       "as_of": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
                 if end:
                     err["requested_end"] = end
                 return err
+            # 取数成功 → 清掉本轮可能残留的代理失败留痕，避免污染同进程后续归因
+            _proxy_failure_notes.pop((str(ticker), "1y", end), None)
 
             # 统一获取 info（带文件缓存，避免重复请求）
             info = _get_info_cached(ticker)
@@ -871,7 +1014,7 @@ def get_ticker_data(ticker: str, session: CachedSession = None,
 
             # 涨跌幅（price 来自 fallback 时 change 为 0）
             if price is not None and prev_close is not None:
-                change = round(price - prev_close, 2)
+                change = _sig_round(price - prev_close, sig=4, min_decimals=2)
                 change_pct = round((price - prev_close) / prev_close * 100, 2) if prev_close != 0 else None
             else:
                 change = None
@@ -1004,13 +1147,19 @@ def get_ticker_data(ticker: str, session: CachedSession = None,
                     out["data_source"] = ds
             return out
         except Exception as e:
-            # 遇到 429 限流时指数退避重试
-            if "429" in str(e) and attempt < max_retries - 1:
+            # 限流退避：判据必须覆盖 yfinance 的 YFRateLimitError —— 它的固定文案
+            # "Too Many Requests. Rate limited. Try after a while." 不含 "429"，
+            # 旧判据 `"429" in str(e)` 漏掉它，导致被限流时只走 1s/2s 短退避。
+            if _is_rate_limited(e) and attempt < max_retries - 1:
                 wait = (2 ** attempt) * 5 + random.uniform(0, 2)
                 time.sleep(wait)
                 continue
             if attempt == max_retries - 1:
-                err = {"ticker": ticker, "error": str(e), "as_of": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                # 代理通道若先失败，把首因拼进 error，避免报告里把符号/超时问题
+                # 归因为"限流"（2026-11-29 BRK.B 实锤：真因 chart/BRK.B HTTP 404）
+                note = _proxy_failure_note(ticker, "1y", end)
+                err = {"ticker": ticker, "error": (str(e) + note),
+                       "as_of": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
                 if end:
                     err["requested_end"] = end
                 return err
@@ -1018,8 +1167,73 @@ def get_ticker_data(ticker: str, session: CachedSession = None,
             time.sleep(wait)
 
 
+def _two_layer_cache_hot(ticker: str, end: str = None, period: str = "1y",
+                         info_required: bool = True) -> bool:
+    """K线缓存与 info 缓存**两件都**新鲜时返回 True（= 该 ticker 本轮零外部请求）。
+
+    用于 fetch_batch 的节流决策：只有真正会打 Yahoo 的 ticker 才占用速率闸，
+    纯读本地缓存的 ticker 不必等。判定口径与 _load_history_cache / _load_asof_cache /
+    _get_info_cached 一致（同样尊重 --no-cache）。这里只 stat 文件不反序列化，
+    成本远低于读取，且不需要持有锁。
+
+    period（2026-11-29 新增）：K 线缓存 key 含周期（`{ticker}_{period}.pkl`），
+    `--bars --period 4mo` 若仍按 "1y" 判定会把"本轮零外部请求"误判成需要过闸。
+    info_required：--bars 只读 K 线、不取 info，此时不该因 info 缓存缺失而占闸。
+    判定偏保守：任何不确定都返回 False（宁可多等 0.3s，不可漏过闸）。
+    """
+    if _RUNTIME.get("no_cache"):
+        return False
+    try:
+        if end:
+            hist_path = _asof_cache_path(ticker, period, end)
+            hist_ttl = None          # 历史模式不可变缓存：无 TTL
+        else:
+            hist_path = os.path.join(_HISTORY_CACHE_DIR, f"{ticker}_{period}.pkl")
+            hist_ttl = _HISTORY_CACHE_TTL
+        info_path = os.path.join(
+            _INFO_CACHE_DIR, f"{hashlib.md5(ticker.upper().encode()).hexdigest()}.json")
+        checks = [(hist_path, hist_ttl)]
+        if info_required:
+            checks.append((info_path, _INFO_CACHE_TTL))
+        for path, ttl in checks:
+            if not os.path.exists(path):
+                return False
+            if ttl is not None and time.time() - os.path.getmtime(path) > ttl:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def _throttle_yahoo_request(min_interval: float = None):
+    """全局速率闸：任意两次 Yahoo 取数起始时刻至少间隔 min_interval 秒。
+
+    2026-11-28 改动说明（实测取证，见 tests/_timing_throttle_evidence.py）：
+    旧实现把 `sleep(random.uniform(0.5, 1.5))` 放在 fetch_batch **主线程的
+    as_completed 收集循环**里。由于所有 future 是一次性 submit、worker 完成即取
+    下一个任务，真正的速率闸门只有 max_workers；收集循环里的 sleep 对请求节奏
+    **没有任何约束**，只是把墙钟拉长（crypto-all 20 个 ticker 的 40 次调用在前
+    6.4 秒已全部完成，其余 13 秒是空转）。因此旧注释里的"限流保护"名不副实。
+    现在把闸门显式搬到取数起始处：请求密度 ≈ 1/min_interval，与旧实现的实测
+    网络窗口（≈0.32s/ticker）持平，不新增限流风险，同时让缓存命中的轮次归零。
+    锁内 sleep 会串行化"起始时刻"，这正是速率闸的语义；并发度仍由 max_workers 决定。
+    """
+    interval = _BATCH_MIN_INTERVAL if min_interval is None else max(0.0, float(min_interval))
+    if interval <= 0:
+        return
+    with _batch_throttle_lock:
+        now = time.monotonic()
+        wait = _batch_last_request_at[0] + interval - now
+        if wait > 0:
+            time.sleep(wait)
+            now = time.monotonic()
+        _batch_last_request_at[0] = now
+
+
 def _fetch_single(ticker, labels=None, session=None, end=None, adj=False):
-    """线程池包装器：获取单个 ticker 数据并附加 label"""
+    """线程池包装器：获取单个 ticker 数据并附加 label（取数前过全局速率闸）"""
+    if not _two_layer_cache_hot(ticker, end):
+        _throttle_yahoo_request()
     data = get_ticker_data(ticker, session=session, end=end, adj=adj)
     if labels and ticker in labels:
         data["label"] = labels[ticker]
@@ -1029,9 +1243,13 @@ def _fetch_single(ticker, labels=None, session=None, end=None, adj=False):
 def fetch_batch(tickers: list, labels: dict = None, cache_ttl: int = 1800,
                 end: str = None, adj: bool = False, concurrency: int = None) -> list:
     """
-    批量获取 ticker 数据（带线程池 + 随机延迟）。
+    批量获取 ticker 数据（线程池 + 全局速率闸）。
 
-    默认 3 并发线程 + 0.5-1.5s 随机间隔，降低 yfinance 限流概率（契约红线：默认不变）。
+    默认 3 并发线程；限流保护由 _throttle_yahoo_request() 的**全局起始时刻闸**
+    （_BATCH_MIN_INTERVAL，默认 0.3s）实现，且缓存两件套都新鲜的 ticker 不占闸。
+    2026-11-28 变更：此前是"3 并发 + 主线程收集循环每条 sleep(0.5,1.5)"，实测该
+    sleep 从不约束请求节奏（40 次调用 6.4s 内全部完成），只是把墙钟按 ticker 数
+    线性拉长；现口径下**对外请求密度与旧实现实测值持平**，但缓存命中的轮次不再空转。
     缓存（双模式架构详见文件头部全局常量区注释）:
       - live  : 历史行情 K 线 30 分钟 TTL + info 12 小时 TTL（--no-cache 可不读）
       - 历史  : --end 时走不可变窗口缓存（无 TTL，独立目录），天然支持多日期回放断点续拉
@@ -1055,10 +1273,151 @@ def fetch_batch(tickers: list, labels: dict = None, cache_ttl: int = 1800,
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {executor.submit(_fetch_single, t, labels, None, end, adj): t for t in tickers}
         for future in as_completed(futures):
-            data = future.result()
-            results.append(data)
-            time.sleep(random.uniform(0.5, 1.5))
+            results.append(future.result())
     return results
+
+
+# ==================== 日线序列出口（--bars，2026-11-29 新增） ====================
+#
+# 为什么必须存在这个出口（取证依据）：AI 做大盘/板块分析时要的是**逐日收盘序列**
+# 与由它派生的多窗口变化率、20 日高低、量能比（vol5/vol20）——而 --tickers 只给
+# 指标快照（price/ma_*/rsi/macd/atr/volume 等标量），CLI 里没有任何参数能吐出
+# 日线序列。结果 AI 只能自己写 `import yfinance; yf.download(...)`，**一写就绕过
+# 本脚本的代理闸与速率闸**：2026-11-29 14:46 的 scripts/_tmp_macro_trend.py 正是
+# 这样把 37 只标的全打在已被 Yahoo 风控的本机 IP 上（YFRateLimitError 全灭），
+# 46 秒后改写 _tmp_bars2.py 走 _fetch_chart_via_proxy 才全部取到。
+# 本出口把这条需求收进 get_history_dataframe（天然 代理 + 两层缓存 + 全局速率闸），
+# 从源头消掉"AI 只能自己 import yfinance"这类绕过。
+#
+# 除零红线：^TNX / DX-Y.NYB 等指数族在 Yahoo chart API 里**没有成交量字段**，
+# vol5/vol20 的分母为空。旧临时脚本写 `vol.iloc[-5:].mean()/vol.iloc[-20:].mean()`
+# 直接 float division by zero（2026-11-29 大盘报告 采集脚本失败项 实录）。
+# 这里统一：**成交量不足 → vol5v20 = None，绝不抛异常**。
+
+
+def _chg_pct(s: pd.Series, n: int):
+    """n 根 bar 前的变化率（%）；样本不足或前值为 0/NaN → None。"""
+    if len(s) <= n:
+        return None
+    prev = safe_float(s.iloc[-1 - n])
+    last = safe_float(s.iloc[-1])
+    if prev is None or last is None or prev == 0:
+        return None
+    return round((last / prev - 1) * 100, 2)
+
+
+def fetch_bars_series(tickers: list, period: str = "4mo", end: str = None,
+                      concurrency: int = None) -> dict:
+    """取**逐日 K 线序列**及其派生量（走 get_history_dataframe：代理 + 缓存 + 速率闸）。
+
+    每个 ticker 返回：
+      bars[]      逐日 {date, open, high, low, close, volume}（volume 无字段时 null）
+      px/date     最后收盘与对应日期
+      d1/d3/d5/d10/d20   相对 n 根 bar 前的变化率（%）
+      hi20/lo20/off_hi20 近 20 日高低、距高点回撤（%）
+      hi_period/lo_period 整窗口高低
+      vol_last    最后一条成交量（无则 None）
+      vol5v20     近 5 日均量 / 近 20 日均量；**成交量不足 → None（不抛异常）**
+      data_source cache/proxy/yfinance；yahoo_symbol 仅当符号被规范化命中时出现
+    失败项：{"ticker", "error"}（错误里带代理通道首因，见 _proxy_failure_note）。
+    """
+    out = {}
+
+    def _one(t):
+        try:
+            df = get_history_dataframe(t, period, end=end)
+            if df is None or df.empty:
+                note = _proxy_failure_note(t, period, end)
+                _proxy_failure_notes.pop((str(t), period, end), None)
+                return {"ticker": t, "error": "无数据" + note}
+            _proxy_failure_notes.pop((str(t), period, end), None)
+            close = df["Close"].dropna() if "Close" in df.columns else pd.Series(dtype=float)
+            if close.empty:
+                return {"ticker": t, "error": "无有效收盘价"}
+            has_vol = "Volume" in df.columns
+            vol = df["Volume"].dropna() if has_vol else pd.Series(dtype=float)
+            vol = vol[vol > 0]
+            bars = []
+            for idx, row in df.iterrows():
+                c = safe_float(row.get("Close"))
+                if c is None:
+                    continue
+                v = safe_float(row.get("Volume")) if has_vol else None
+                # 指数族（^TNX / DX-Y.NYB）Yahoo 无成交量字段、整列为 0 → 输出 null，
+                # 避免下游 sum(volumes)/len(volumes) 静默得到 0 再除零
+                if v is not None and v <= 0:
+                    v = None
+                bars.append({
+                    "date": idx.strftime("%Y-%m-%d"),
+                    "open": safe_float(row.get("Open")),
+                    "high": safe_float(row.get("High")),
+                    "low": safe_float(row.get("Low")),
+                    "close": c,
+                    "volume": v,
+                })
+            px = safe_float(close.iloc[-1])
+            res = {
+                "ticker": t,
+                "period": period,
+                "bars_count": len(bars),
+                "px": px,
+                "date": close.index[-1].strftime("%Y-%m-%d"),
+                "d1": _chg_pct(close, 1), "d3": _chg_pct(close, 3),
+                "d5": _chg_pct(close, 5), "d10": _chg_pct(close, 10),
+                "d20": _chg_pct(close, 20),
+                "data_source": df.attrs.get("data_source"),
+                "bars": bars,
+            }
+            if (ds := df.attrs.get("yahoo_symbol")) and ds != str(t).strip():
+                res["yahoo_symbol"] = ds
+            hi = df["High"].dropna() if "High" in df.columns else pd.Series(dtype=float)
+            lo = df["Low"].dropna() if "Low" in df.columns else pd.Series(dtype=float)
+            if len(hi) >= 20 and px:
+                hi20 = safe_float(hi.iloc[-20:].max())
+                res["hi20"] = hi20
+                res["off_hi20"] = round((px / hi20 - 1) * 100, 2) if hi20 else None
+            if len(lo) >= 20:
+                res["lo20"] = safe_float(lo.iloc[-20:].min())
+            res["hi_period"] = safe_float(close.max())
+            res["lo_period"] = safe_float(close.min())
+            # 量能比：成交量缺失（^TNX / DX-Y.NYB 等无 Volume 字段）→ None，禁止除零
+            if len(vol) >= 20:
+                v20 = safe_float(vol.iloc[-20:].mean())
+                v5 = safe_float(vol.iloc[-5:].mean())
+                res["vol_last"] = safe_float(vol.iloc[-1])
+                res["vol5v20"] = round(v5 / v20, 2) if (v20 and v5 is not None) else None
+            else:
+                res["vol_last"] = safe_float(vol.iloc[-1]) if not vol.empty else None
+                res["vol5v20"] = None
+                res["volume_note"] = ("该序列无成交量字段或样本不足 20 条（指数族常见）"
+                                      "→ vol5v20=null，勿自行除法")
+            return res
+        except Exception as e:
+            note = _proxy_failure_note(t, period, end)
+            _proxy_failure_notes.pop((str(t), period, end), None)
+            return {"ticker": t, "error": f"{type(e).__name__}: {str(e)[:200]}{note}"}
+
+    uniq = []
+    seen = set()
+    for t in tickers:
+        if t and t not in seen:
+            seen.add(t)
+            uniq.append(t)
+
+    # 与 fetch_batch 同款线程池；速率闸在 _fetch_single 里，这里走 get_history_dataframe
+    # 这条链，需在取数前自行过闸（K 线缓存新鲜即不占闸——本出口不取 info）
+    workers = max(1, int(concurrency or _RUNTIME["concurrency"]))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        def _guarded(t):
+            if not _two_layer_cache_hot(t, end, period=period, info_required=False):
+                _throttle_yahoo_request()
+            return _one(t)
+        futures = {executor.submit(_guarded, t): t for t in uniq}
+        for future in as_completed(futures):
+            r = future.result()
+            out[r["ticker"]] = r
+
+    return {"tickers": uniq, "data": out}
 
 
 # --fields/--minimal 字段过滤（默认不过滤；元信息与 error 项始终保留）
@@ -1678,24 +2037,43 @@ _MONTH_ABBR = {m.lower(): i for i, m in enumerate(
      "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
 
 
+def _implied_year(month: int, day: int) -> str:
+    """无年份的「月+日」→ ISO。ForexFactory 日历是"本周+下周"滚动窗口，跨年周会出现
+    Dec31 与 Jan02 同屏：月份比今天小很多视为**明年**，大很多视为**去年**。
+    """
+    today = datetime.date.today()
+    year = today.year
+    if month < today.month - 6:
+        year += 1
+    elif month > today.month + 6:
+        year -= 1
+    return f"{year:04d}-{month:02d}-{int(day):02d}"
+
+
 def _norm_event_date(raw):
     """将各种事件日期格式归一化为 ISO YYYY-MM-DD，无法解析返回 None。
 
     支持: '2026-09-10' / '2026-09-10T04:15:00-04:00'（ISO）、
-          'Sep10'（FF HTML）、'September 09, 2026'（FRED）
+          'Sep10'（FF HTML）、'Fri Nov 27' / 'Sat Nov 28'（FF HTML，2026-11 起带星期前缀）、
+          'April 17-18*'（Fed 会议，取首日并容忍尾部 *）、'September 09, 2026'（FRED）
+
+    ⚠ 星期前缀这一支是必须的：上游加上星期后，旧正则 `^([A-Za-z]{3,9})\\s?(\\d{1,2})$`
+    会**整批**匹配失败（实测 82 条里 53 条不可解析），这些条目被排序扔到列表末尾，
+    于是任何"未来 N 天"窗口都筛不到它们——Core PCE / Prelim GDP / AUD CPI 等
+    高影响事件全部漏掉，Step 1-D 的事件窗口直接失效。
     """
     if not raw:
         return None
-    s = str(raw).strip()
+    s = str(raw).strip().rstrip("*").strip()
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
     if m:
         return s[:10]
-    m = re.match(r"^([A-Za-z]{3,9})\s?(\d{1,2})$", s)
+    m = re.match(r"^(?:[A-Za-z]{3}\s+)?([A-Za-z]{3,9})\s?(\d{1,2})(?:\s*-\s*\d{1,2})?$", s)
     if m:
         mon = _MONTH_ABBR.get(m.group(1).lower()[:3])
         if mon:
-            return f"{datetime.date.today().year:04d}-{mon:02d}-{int(m.group(2)):02d}"
-    m = re.match(r"^([A-Za-z]+) (\d{1,2}), (\d{4})$", s)
+            return _implied_year(mon, int(m.group(2)))
+    m = re.match(r"^([A-Za-z]+)\s+(\d{1,2}),\s+(\d{4})$", s)
     if m:
         mon = _MONTH_ABBR.get(m.group(1).lower()[:3])
         if mon:
@@ -1708,6 +2086,14 @@ def _fetch_ff_json_calendar():
 
     URL: https://nfs.faireconomy.media/ff_calendar_thisweek.json
     返回事件列表（仅今天及之后的事件）
+
+    ⚠ 本周末会返回 0 条，这是上游覆盖窗口的必然结果、不是解析 bug：该文件只覆盖
+    **日历周**（周一~周日，实测 11-27 晚覆盖 11-22 → 11-27 08:30，77 条全在过去），
+    而这里按设计只要未来事件 → 全被滤掉。上游**没有** nextweek 端点
+    （`ff_calendar_nextweek.json` 实测 HTTP 404），无法补齐下周。
+    窗口筛选靠源1（ForexFactory HTML，45 条含下周）——前提是 `_norm_event_date`
+    能解析它的带星期前缀日期，这也是本函数原先"最干净的源反而空转"的真正原因。
+    另外该端点会被限流（实测 HTTP 429），失败静默返回 [] 属预期降级。
     """
     url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
     text = _fetch_url(url, timeout=15)
@@ -1732,7 +2118,9 @@ def _fetch_ff_json_calendar():
         if dt < now - datetime.timedelta(hours=2):
             continue  # 只要今天及之后的事件
         out.append({
-            "date": dt.strftime("%b%d"),
+            # 上游给的是带时区的完整 ISO 时间，这里保留 ISO 日期而不是 strftime("%b%d")：
+            # "Nov27" 这种无年份形式跨年会有歧义，且要再靠 _norm_event_date 推断年份。
+            "date": dt.date().isoformat(),
             "time": dt.strftime("%H:%M"),
             "event": it.get("title", "?"),
             "country": it.get("country", "?"),
@@ -1811,6 +2199,13 @@ def _fetch_fred_calendar(days=14, end=None):
                 continue
             # 12 小时制转 24 小时制（"7:30 am" → "07:30"），保证同日排序正确
             time_s = time_s.strip()
+            # FRED 日历里"每天都有"的条目是**无发布时刻**的常驻数据流（实测每天一条
+            # rid=101 "FOMC Press Release" + SOFR/利率曲线等 20 余条），白名单里的真发布
+            # （CPI/NFP/GDP/零售…）都带具体时刻 → 无时刻即跳过。
+            # 注意上游用 'N/A' 表示无时刻（不是空串），必须一并挡掉，否则 14 天窗口
+            # 会堆出假 FOMC，与源4 的真会议日期混在一起没法用。
+            if time_s in ("", "N/A", "n/a", "-", "—"):
+                continue
             tm = re.match(r"^(\d{1,2}):(\d{2})\s*([ap])m$", time_s, re.IGNORECASE)
             if tm:
                 h = int(tm.group(1)) % 12
@@ -1860,12 +2255,14 @@ def fetch_economic_calendar(end=None):
     源3: FRED 发布日历（今日至 +14 天，仅白名单内的重要美国宏观发布，如 CPI/PPI/NFP/零售）
       URL: https://fred.stlouisfed.org/releases/calendar?vs=YYYY-MM-DD&ve=YYYY-MM-DD
       需 curl_cffi 模拟浏览器 TLS（urllib 直连超时）；无 curl_cffi 时自动跳过
+      ⚠ 只收**带发布时刻**的行：FRED 每天都有无时刻的常驻数据流（含 rid=101
+        "FOMC Press Release"），收下会让 14 天窗口堆满假 FOMC。
 
-    源4: Fed Calendar（FOMC 会议日期，备用补充）
+    源4: Fed Calendar（FOMC 会议日期，备用补充；只输出今天及以后的会议）
       URL: https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
-      预期 HTML 结构:
-      <div class="fomc-meeting__month">June</div>
-      <div class="fomc-meeting__date">17-18</div>
+      按「YYYY FOMC Meetings」年份面板分块解析，每个 <div class="row fomc-meeting">
+      块内取 month + date → 真 ISO 日期（month div 30 个 / date div 57 个，
+      按下标 zip 会错位，且旧输出 'April 17-18*' 无年份不可解析）。
 
     输出: 事件列表（按日期升序，非 ISO 日期排最后，上限 150 条）。
       每项: {date, time?, event, country?, impact?, actual?, forecast?, previous?, source}
@@ -2020,25 +2417,37 @@ def fetch_economic_calendar(end=None):
     results.extend(fred_events)
 
     # 源4: Fed Calendar (FOMC 会议，备用补充)
+    # 按「YYYY FOMC Meetings」年份面板分块解析，面板内 month/date zip（跨年时全局
+    # month 30 个 / date 57 个，跨面板按下标 zip 会错位），输出真 ISO 日期；
+    # 旧代码输出 'April 17-18*' 这种**无年份**字符串 → _norm_event_date 一律返回
+    # None，既不能窗口筛选也不能去重。
+    # ⚠ 不要改回按 <div class="row fomc-meeting"> 切块：该页 HTML 有畸形属性
+    # （`class="row fomc-meeting" ">`），切块只切出 4 块，2026 全年 8 个会议丢一半，
+    # 连"下次会议 12-08/09"都拿不到。跨年复合月份（Apr/May、Jan/Feb）取前一个。
+    # 只保留今天及以后的会议（事件窗口要的正是"下次开会"）。
     url2 = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
     html = _fetch_url(url2, timeout=10)
     if html:
-        fomc_dates = re.findall(
-            r'<div[^>]*class="fomc-meeting__date[^"]*"[^>]*>(.*?)</div>',
-            html, re.DOTALL
-        )
-        fomc_months = re.findall(
-            r'<div[^>]*class="fomc-meeting__month[^"]*"[^>]*>(.*?)</div>',
-            html, re.DOTALL
-        )
-        for i in range(min(len(fomc_dates), 8)):
-            month = _clean_html(fomc_months[i]) if i < len(fomc_months) else ""
-            date = _clean_html(fomc_dates[i])
-            results.append({
-                "date": f"{month} {date}",
-                "event": "FOMC Meeting",
-                "source": "federalreserve"
-            })
+        today_iso = datetime.date.today().isoformat()
+        panels = re.split(r'<h4><a id="\d+">(\d{4}) FOMC Meetings</a>', html)
+        for pi in range(1, len(panels) - 1, 2):
+            year_s, chunk = panels[pi], panels[pi + 1]
+            months = re.findall(r'fomc-meeting__month[^>]*>(.*?)</div>', chunk, re.DOTALL)
+            dates = re.findall(r'fomc-meeting__date[^>]*>(.*?)</div>', chunk, re.DOTALL)
+            for m_raw, d_raw in zip(months, dates):
+                month_name = _clean_html(m_raw).split("/")[0].strip().lower()[:3]
+                mon = _MONTH_ABBR.get(month_name)
+                dm = re.match(r"(\d{1,2})", _clean_html(d_raw))
+                if not mon or not dm:
+                    continue
+                iso = f"{year_s}-{mon:02d}-{int(dm.group(1)):02d}"
+                if iso < today_iso:
+                    continue  # 过去的会议不进窗口
+                results.append({
+                    "date": iso,
+                    "event": "FOMC Meeting",
+                    "source": "federalreserve"
+                })
 
     # 去重: 同事件+同日期只保留先出现的（源优先级: 源1 > 源2 > 源3 > 源4）
     seen = set()
@@ -2822,7 +3231,7 @@ def calc_atr(df, period=14):
         )
     )
     atr = float(np.mean(tr[-period:]))
-    return round(atr, 4)
+    return _sig_round(atr, sig=4, min_decimals=4)
 
 
 def calc_cci(df, period=14):
@@ -3100,8 +3509,25 @@ def fetch_option_chain(ticker, expiries=None, side="both", strike_pct=0.20,
         except Exception:
             pass
 
-    url = f"https://query1.finance.yahoo.com/v7/finance/options/{ticker}"
-    base = _fetch_proxy_json(url)
+    # 符号候选（BRK.B → BRK-B）：options API 对带点类别后缀返回 **result 存在但
+    # expirationDates 为空**（实测 BRK.B 0 个 / BRK-B 15 个），所以判据必须是
+    # "有到期日"，不能只判 result 是否存在，否则永远停在带点写法上。
+    url, base = None, None
+    tried_syms = []
+    for sym in _yahoo_symbol_candidates(ticker):
+        cand_url = f"https://query1.finance.yahoo.com/v7/finance/options/{sym}"
+        cand = _fetch_proxy_json(cand_url)
+        res0 = (((cand or {}).get("optionChain") or {}).get("result") or [None])[0]
+        if not res0:
+            continue
+        tried_syms.append(sym)
+        if res0.get("expirationDates"):
+            base, url = cand, cand_url
+            break
+        if base is None:
+            # 有 result 但无到期日：留作 spot 兜底，url 必须与 base 同源，
+            # 否则后续按 date 取合约会用错符号的 url
+            base, url = cand, cand_url
     ts_by_iso, iso_all, spot = {}, [], None
     if base:
         try:
@@ -3536,7 +3962,7 @@ def main():
     parser.add_argument("--opt-side", dest="opt_side", choices=["put", "call", "both"],
                         default="both", help="期权链只取 put / 只取 call / 两者（默认 both）")
     parser.add_argument("--opt-strike-pct", dest="opt_strike_pct", type=float, default=0.20,
-                        help="只保留现价 ±该比例的行使价（默认 0.20＝±20%）")
+                        help="只保留现价 ±该比例的行使价（默认 0.20＝±20%%）")
     parser.add_argument("--opt-all", dest="opt_all", action="store_true",
                         help="不过滤行使价、不按未平仓量裁剪（输出很大，慎用）")
 
@@ -3556,13 +3982,26 @@ def main():
     parser.add_argument("--retries", type=int, default=3,
                         help="单 ticker 取数重试次数（默认 3，与旧版一致）")
     parser.add_argument("--concurrency", type=int, default=3,
-                        help="批量并发线程数（默认 3 + 随机延迟，限流保护设计，勿随意调大）")
+                        help="批量并发线程数（默认 3；限流由全局起始时刻速率闸控制，"
+                             "默认最小间隔 0.3s，可用环境变量 YF_BATCH_MIN_INTERVAL 调整）")
     parser.add_argument("--out", type=str, default=None,
                         help="结果 JSON 落盘路径；给了 --out 时 stdout 只打印一行摘要"
                              "（默认不传 = 现有 stdout 契约完全不变）")
     parser.add_argument("--sector-median", dest="sector_median", action="store_true",
                         help="按 sector 算批次内 PE/P-S/EV-EBITDA 中位数并附到每条记录"
                              "（opt-in，默认关闭；样本<3 的板块不写）")
+
+    # ---------- 日线序列出口（--bars，2026-11-29 新增；opt-in 独立模式） ----------
+    # 存在理由见 fetch_bars_series 注释：不做这个出口，AI 做大盘/板块的多窗口变化率
+    # 与量能比时只能自己 import yfinance，从而绕过代理闸（2026-11-29 实锤 37 只全灭）。
+    parser.add_argument("--bars", type=str, default=None, metavar="TICKER[,TICKER…]",
+                        help="取**逐日 K 线序列**及派生量（d1/d3/d5/d10/d20、hi20/lo20/"
+                             "off_hi20、hi_period/lo_period、vol5v20）——做大盘/板块趋势、"
+                             "量能比、多窗口变化率用它，禁止自己 import yfinance 取 bar。"
+                             "内部走 get_history_dataframe（代理 + 缓存 + 速率闸）；"
+                             "可与 --batch/--tickers 组合，--period 控窗口，--end 可回放")
+    parser.add_argument("--period", type=str, default="4mo",
+                        help="--bars 的取数窗口（默认 4mo；支持 1mo/3mo/4mo/6mo/1y/2y/5y/max）")
 
     args = parser.parse_args()
 
@@ -3606,6 +4045,63 @@ def main():
                 print(f"   候选列表 ({len(result['candidates'])} 条):")
                 for c in result["candidates"]:
                     print(f"     {c['symbol']:10s} | {c['name']:35s} | {c['exchange']:6s} | {c['quote_type']}")
+        return
+
+    # ========== --bars 独立模式（日线序列出口，2026-11-29 新增） ==========
+    # 做大盘/板块趋势、多窗口变化率、量能比（vol5/vol20）时取逐日 K 线序列。
+    # 可与 --batch/--tickers 组合；单独给 --bars 时用逗号列表。
+    if args.bars and not args.fetch_url:
+        bt = [t.strip() for t in args.bars.split(",") if t.strip()]
+        if args.batch:
+            bi = BATCHES.get(args.batch)
+            if not bi:
+                print(f"❌ 未知批次: {args.batch}")
+                sys.exit(1)
+            bt = bi["tickers"] + bt
+        if args.tickers:
+            bt = bt + [t.strip() for t in args.tickers.split(",") if t.strip()]
+        if not bt:
+            print("❌ --bars 需要 TICKER 列表，或配合 --batch/--tickers")
+            sys.exit(1)
+        res = fetch_bars_series(bt, period=args.period, end=args.end,
+                                concurrency=args.concurrency)
+        data = res["data"]
+        fails = [v for v in data.values() if isinstance(v, dict) and v.get("error")]
+        result = {
+            "mode": "bars",
+            "market": args.market,
+            "batch": args.batch,
+            "period": args.period,
+            "fetched_at": datetime.datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "count": len(data),
+            "requested_end": args.end,
+            "point_in_time": True,   # K 线是时点数据；每根 bar 即当日值
+            "data": data,
+        }
+        if fails:
+            result["失败项"] = [{"ticker": v.get("ticker"), "error": str(v.get("error"))[:200]}
+                               for v in fails]
+        if args.out:
+            out_dir = os.path.dirname(os.path.abspath(args.out))
+            os.makedirs(out_dir, exist_ok=True)
+            with open(args.out, "w", encoding="utf-8") as f:
+                json.dump(result, f, ensure_ascii=False, indent=2)
+            novol = [k for k, v in data.items()
+                     if isinstance(v, dict) and not v.get("error") and v.get("vol5v20") is None]
+            print(f"已写入 {args.out} | bars模式 period={args.period} count={len(data)} "
+                  f"失败={len(fails)} 无成交量序列={len(novol)}"
+                  f"{('（' + ','.join(novol) + '）') if novol else ''} 截至={args.end or 'live'}")
+            return
+        if args.output == "json":
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            for t, v in data.items():
+                if v.get("error"):
+                    print(f"{t:<10} 取数失败: {v['error']}")
+                    continue
+                print(f"{t:<10} {v['date']} px={v['px']} d5={v['d5']}% d20={v['d20']}% "
+                      f"off_hi20={v.get('off_hi20')}% vol5v20={v.get('vol5v20')} "
+                      f"bars={v['bars_count']} src={v.get('data_source')}")
         return
 
     # ========== --options 独立模式（期权链，2026-10-18 新增） ==========

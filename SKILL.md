@@ -120,6 +120,24 @@ web\_search 使用 Tavily 引擎，每月限额 1000 次，超出后 web\_search
 - 因此**券商账户侧字段**（可借数量、借券费率、做空保证金要求）在分析层一律标 `missing`：做空拥挤度用公开 `short_pct_of_float` / `short_days_to_cover` / `short_interest_prior` 判定；「能否真的借到券、成本多少」由**执行层下单时兜底**（不可借券的订单会被券商拒单）。
 - 账户 / 持仓 / 委托 / 成交等**账户侧事实**仍按上一节走 `vnpy_mcp` 工具（`get_accounts`、`get_positions` 等）——那是量化系统已建立的连接，与本技能自己去连券商是两回事。
 
+### 🔴 取 Yahoo 行情的红线（2026-11-29 定，不可越界）
+
+**只要本机代理端口（默认 `127.0.0.1:10808`，环境变量 `YF_SOCKS5`）是通的，任何取 Yahoo 行情的代码——包括一次性临时脚本——必须经 `get_market_data.py` 的通道**：
+
+```python
+import sys; sys.path.insert(0, "<skill>/scripts")
+from get_market_data import get_history_dataframe, fetch_bars_series, _fetch_chart_via_proxy
+```
+
+**禁止**在临时脚本里写 `yf.download(...)` / `yf.Ticker(t).history(...)` / `yf.Ticker(t).info` / `yf.Ticker(t).options` / 裸 `requests` 或 `curl_cffi` 直连 Yahoo。原因（2026-11-29 实锤）：
+
+- 本机出口 IP 已被 Yahoo 风控：`yf.Ticker().history()` 连打 9 次（含 AAPL/NVDA）**9/9 全部 `YFRateLimitError`**；裸 curl_cffi 直连得 **HTTP 403**。走脚本的 socks5h + `impersonate=chrome` 通道则 0.8s 返回 251 行——**代理没被限流，原生路径基本不可用**。
+- 绕过脚本入口 = 同时丢掉 **代理闸 + 两层缓存 + 全局速率闸**三样。14:46 的临时脚本 `yf.download(37 只, threads=True)` 因此 37 只全灭；46 秒后改写走 `_fetch_chart_via_proxy` 全部取到。
+- **要逐日 K 线序列（多窗口变化率、20 日高低、量能比 vol5/vol20）时用 `--bars`，不要自己取 bar**：
+  `python scripts/get_market_data.py --bars SPY,QQQ,^TNX --period 4mo --out tests/bars.json`
+  它内部走 `get_history_dataframe`（代理 + 缓存 + 速率闸），直接给出 `d1/d3/d5/d10/d20`、`hi20/lo20/off_hi20`、`hi_period/lo_period`、`vol5v20`。`^TNX`/`DX-Y.NYB` 这类无成交量字段（整列为 0）的序列，`vol5v20` 为 `null` 且 `bars[].volume` 为 `null` —— **不得自行 `sum(volumes)/len(volumes)`**，那是 11-29 大盘报告里 `float division by zero` 的来源。
+- 取数失败时 `失败项` 里的 `error` 现在会带**代理通道首因**（如 `（代理通道先失败：RuntimeError: … HTTP 404）`）。归因以它为准，不得只按最后的限流文案写"通道故障"。
+
 ## 大盘与板块和资金流向分析
 
 本技能支持对**不同交易市场**进行大盘走势、板块轮动和资金流向的综合分析。详细说明见 [docs/大盘与板块和资金流向分析/00\_index.md](docs/大盘与板块和资金流向分析/00_index.md)。
@@ -219,7 +237,7 @@ web\_search 使用 Tavily 引擎，每月限额 1000 次，超出后 web\_search
 
 - **核心逻辑**: **趋势** = 突破回踩确认后一笔进场吃一段趋势（网格关闭，止损=形态失效线，盈亏比预期 ≥3:1~5:1）；**反转** = 大级别结构位反向接货，等均值修复到中轴离场（抓V反 / 阶段抄底两种入场锚定）；**波动收波** = 8~10 格区间来回赚差价（网格方向跟随大环境，单边打穿即认输）
 - **风险控制**: 固定止损恒开（关闭则禁止开新仓）+ 按意图的目标止盈/盈利离场 + `加仓限价`单值防追高（多头=首仓区间上沿作最高买入价、空头=下沿作最低卖出价）+ 平仓冷却；阶段流转：空仓观察 → 等待首仓 → 首仓建立中 → 网格管理期 → 利润收割期 → 风险退出期（持仓期任一阶段可因基本面恶化/止损触发/重大风险直入风险退出期）
-- **意图执行**: 三明治结构——核心思路=宪法（人工/宏观层写，AI 只读核对）、备注=本手合同（方向/依据/目标位/失效价/时限/考核条款，开仓前写好）、通知=短期禁令电报；持仓期换意图须满足兼容三条件+重大变化，否则先清仓再切
+- **意图执行**: 三明治结构——核心思路=宪法（人工/宏观层写，AI 只读核对）、备注=本手合同（方向/依据/目标位/失效价/时限/考核条款，开仓前写好）、通知=短期禁令电报；**意图切换只在仓位=0 发生**：持仓期不得换意图（代码层三重封死，见 `docs/多用途网格策略/00-Index.md` §1.3），要换先按该意图的失败判据退出到空仓，再整套换参；**CCI口径**: 备注/理由引用CCI只写参数口径（网格K线周期×CCI周期，如 5m CCI(35)），不手算指标值、不输出"实算≈N"，择时判定由代码执行
 - **适用场景**: 震荡、趋势、深跌修复等不同行情形态各选对应意图；支持做多和做空双向（美股、加密货币）
 
 具体见文档：
@@ -290,8 +308,11 @@ tiger-stock-strategy-analysis 目录下应该有本 SKILL.md，docs 目录，scr
 | `get_market_data.py`           | `pip install yfinance`                              | 获取结构化价格数据（含均线、52周百分位）                          |
 | `get_market_data.py`           | `pip install requests requests-cache beautifulsoup4 numpy pandas lxml` | HTTP 请求、HTML 解析、数值计算（ATR/CCI/支撑压力位）、DataFrame 数据处理（顶层硬依赖，含 pd.read_html 所需的 lxml）。注：requests-cache 为历史遗留依赖，**未启用**（yfinance 1.5.2 拒绝缓存会话）；实际缓存=K线 pkl 30min + info json 12h 两层，`--no-cache` 穿透 |
 | `get_market_data.py`（历史模式） | （无新增依赖）                            | `--end YYYY-MM-DD` 回放取数（period1/period2 + adj_close 复权列 + 独立不可变窗口缓存 `--cache-dir`）；`--fields/--minimal/--retries/--concurrency` 批量控制；缺省不传 = live 行为不变。**v3(2026-10-18)**：`--out <path>` 结果落盘 + stdout 只回一行摘要（不传 = stdout 逐字节不变，保护 subprocess 消费者）；`--sector-median` 批次内同板块 PE/P-S/EV-EBITDA 中位数（opt-in，样本<3 不写）；**修正 `--no-cache` 此前不穿透 12h info 缓存**的缺陷（现两层缓存一致：不读但仍写入） |
+| `get_market_data.py`（批量节流口径，**2026-11-28 改**） | （无新增依赖，`threading` 为标准库） | `fetch_batch` 的限流保护从"主线程 `as_completed` 每条 `sleep(0.5,1.5)`"改为**全局起始时刻速率闸**：任意两次 Yahoo 取数起始间隔 ≥ `_BATCH_MIN_INTERVAL`（默认 0.3s，环境变量 `YF_BATCH_MIN_INTERVAL` 可调），且 K线+info **两件套缓存都新鲜**的 ticker 不占闸（`_two_layer_cache_hot`）。改动依据：实测旧 sleep 位于结果收集循环、所有 future 一次性 submit，真正的速率闸门只有 `max_workers`——旧 sleep 从未约束请求节奏（20 ticker 的 40 次调用 6.4s 内全部完成，其余 13s 为空转），"限流保护"名不副实。0.3s 取自旧实现**实测**密度（6.4s/20≈0.32s per ticker），**对外请求密度持平、不新增限流风险**。实测墙钟：crypto-all 冷 24s→10s、热 22s→2s（进程内 19.7s→0.05s）；us-all 冷 49s→19s、热 46s→1s。输出契约零变化（count/字段集一致，回归 72 通过/3 失败＝改前基线，失败项均为上游限流与评级源）。取证脚本：`tests/_timing_throttle_evidence.py` |
 | `get_market_data.py`（v3 新增字段，只增不改） | （无新增依赖） | 每条记录新增：做空 `short_interest` / `short_interest_prior` / `short_pct_of_float`（小数）/ `short_days_to_cover`；估值 `ps_ratio` / `peg_ratio` / `ev_ebitda`（`ev_ebitda_derived` 标记本地推算）/ `earnings_growth` / `profit_margins` / `fcf_yield` / `net_debt_to_ebitda`；技术面 `rsi_14` / `macd` / `macd_signal` / `macd_hist` / `atr_14`（本地由 K 线算，`--end` 下按截止日截断）。做空字段是 Yahoo 双月快照 → `--as-of` 不可回溯，报告标 `point_in_time=false`。**入口已统一强制 stdout/stderr 为 UTF-8**（修 GBK 控制台中文/符号崩溃，即 A1 子进程解码崩溃根因），调用方不再需要 `-X utf8` / `PYTHONIOENCODING` |
 | `get_market_data.py --options`（期权链，2026-10-18 新增） | （无新增依赖，复用既有代理 + crumb 通道） | 期权链取数：`--options TICKER`（`--opt-side put/call/both`、`--opt-expiry`、`--opt-strike-pct`、`--opt-all`、支持 `--out`）。返回 `expiry_summary[]`（DTE / put·call 未平仓量 / IV 中位数）、`contracts[]`（strike / moneyness / iv / OI / volume / bid·ask / `premium_pct_of_spot` / `breakeven` / `bid_ask_spread_pct`）、`put_call_oi_ratio`、`iv_atm_put_median`；30 分钟缓存。**只有当前挂牌合约 → `--end/--as-of` 直接拒绝**（P0-5 类②） |
+| `get_market_data.py --bars`（**日线序列出口，2026-11-29 新增**） | （无新增依赖，复用 `concurrent.futures` 标准库） | 取**逐日 K 线序列**与派生量，替代 AI 自己 `import yfinance` 取 bar（**绕过代理闸是这一类任务的实锤故障源**）。`--bars TICKER[,…]`（可与 `--batch`/`--tickers` 组合）、`--period 4mo`（默认）、支持 `--end` 回放与 `--out` 落盘。每 ticker 返回 `bars[]`（逐日 OHLCV）+ `px/date/d1/d3/d5/d10/d20/hi20/lo20/off_hi20/hi_period/lo_period/vol_last/vol5v20/data_source`。内部走 `get_history_dataframe`＝**代理 + 两层缓存 + 全局速率闸**（`_two_layer_cache_hot` 已扩为周期感知 + `info_required=False`，`--bars` 不取 info 就不因 info 缺失占闸）。🔴 **无成交量序列**（`^TNX`/`DX-Y.NYB`/`^VIX`：Yahoo 该列整列为 0）→ `vol5v20=null`、`bars[].volume=null` + `volume_note`，**禁止自行 `sum/len` 除法**（11-29 大盘报告 `float division by zero` 的来源）。实测：`--bars SPY,QQQ,^TNX,DX-Y.NYB,BRK.B --period 4mo` 3.6s 全部成功，`失败=0 无成交量序列=2（^TNX,DX-Y.NYB）` |
+| `get_market_data.py`（符号规范化 + 归因修复，**2026-11-29 改**） | （无新增依赖） | 修三处：① **Yahoo 符号候选**（`_yahoo_symbol_candidates`）——Yahoo chart/quoteSummary/options 对**带点类别后缀的美股多类股只认破折号**（`chart/BRK.B` HTTP 404、`chart/BRK-B` 200；`BF.B`/`STZ.B` 同；`options/BRK.B` 返回 result 但 **0 个到期日**、BRK-B 15 个；`quoteSummary/BRK.B` 只回 price+summaryDetail，做空/估值模块全缺）。规则收窄为**仅末段单字母**才追加破折号变体，因为 A股/港股/指数后缀**必须保留点**（`600519.SS` 200 vs `600519-SS` 404、`0700.HK` 200 vs 404、`DX-Y.NYB` 200）；**绝不去后缀**（`BRK.B→BRK` 会静默取到 A 类，价格差 ~2000 倍且无报错）。命中变体时输出带 `yahoo_symbol` 标记。影响面：BRK.B/BF.B/STZ.B 这类标的此前**系统性取不到数**，被当"数据缺失"过滤＝静默剔出选股池。② **代理失败首因留痕**（`_note_proxy_failure`/`_proxy_failure_note`）——旧代码 `except Exception: pass` 吞掉代理错误，产物里只剩原生通道的限流文案，归因全错（11-29 记录写"限流"、真因是 `chart/BRK.B` 404）；现 `error` 追加 `（代理通道先失败：…）`。③ **限流退避判据**（`_is_rate_limited`）——旧判据 `"429" in str(e)` 漏掉 yfinance 的 `YFRateLimitError`（固定文案 `Too Many Requests. Rate limited.` 不含 429），导致被限流时只走 1s/2s 短退避而非设计的 5/10/20s。另清掉 `get_ticker_data` 里的死变量 `stock = yf.Ticker(ticker)`（无任何调用点）。回归：自有 27/27 通过；技能 `test_get_market_data.py` **72 通过/3 失败＝11-28 基线同一三项**（MarketBeat 评级源无响应 ×2、加密货币搜索），`--batch`/`--tickers` 输出契约零变化（顶层键与字段集逐条比对一致）|
 | `get_market_data.py --fetch-url web-indicators`（历史模式，P0-6 2026-10-18 新增） | （无新增依赖，FRED CSV + curl_cffi 指纹） | `--end` 下宏观指标回溯层：`CPI`（FRED `CPIAUCSL`/`CPILFESL`，`value`＝同比 + `headline_mom_pct`/`core_yoy_pct`）、`Liquidity`（`WALCL−WTREGEN−RRPONTSYD`，$bn + 三分项）、`FOMC`（`DFEDTARU`/`DFEDTARL` → `target_range`/`range_since`/`last_move`）、`MarginDebt`（FINRA 月度，第三方再加工，`source=direct:third_party:*` + `debit_yoy_pct`/`excess_leverage`）、`Calendar`（FRED 日历 as-of 前 7 天）。实测 `--end 2025-06-30`：**hit 2/14 → 7/14**（加 VIX 族 10/14 可用），9.3 s。`FearGreed`/`FedWatch`/`PutCallRatio`/`Buyback`/`IPO`/`Secondary`/`Earnings` 保持 `asof_unsupported`（源头只有当前快照，PutCall 的 CBOE CSV 实测 403、Yahoo `^PUT` 量纲不符）；历史模式搜索层禁用 → `source_layers=direct:asof-only`，全部 `point_in_time=false` |
 | `get_market_data.py`（可选）     | `pip install curl_cffi`                             | 可选：走代理直调 Yahoo chart API，替代被风控的 yfinance 内部请求；未安装自动降级 |
 | `get_market_data.py`（calendar） | `pip install -U camoufox[geoip]` + `camoufox fetch` | 必须绕过 Cloudflare 获取 ForexFactory 经济日历           |

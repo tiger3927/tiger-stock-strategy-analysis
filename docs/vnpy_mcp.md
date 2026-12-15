@@ -177,7 +177,7 @@ ping → "pong"（服务正常）
 | 工具 | 用途 | 关键参数 |
 |------|------|---------|
 | `get_tick` | 获取指定合约最新 Tick 行情 | `vt_symbol` |
-| `get_history_bars` | 获取指定合约历史 K 线。**推荐直接传 `vt_symbol`**（服务端自动解析 symbol/exchange/gateway_name）；或传 `symbol`+`exchange`+`gateway_name` 三参数（必须取自 `get_contract` / `get_all_contracts` 返回字段，严禁自行猜测） | `vt_symbol` / `symbol`、`exchange`、`gateway_name`、`interval`（可选 `1m`/`1h`/`d`，默认 `1m`）、`start`、`end`（日期，缺省为当天） |
+| `get_history_bars` | 获取指定合约历史 K 线。**推荐直接传 `vt_symbol`**（服务端自动解析 symbol/exchange/gateway_name）；或传 `symbol`+`exchange`+`gateway_name` 三参数（必须取自 `get_contract` / `get_all_contracts` 返回字段，严禁自行猜测） | `vt_symbol` / `symbol`、`exchange`、`gateway_name`、`interval`（任意网关 `1m`/`1h`/`d`，日线写 `d` 或 `1d`；**仅 BINANCE_LINEAR** 另支持 `3m/5m/15m/30m/2h/4h/6h/8h/12h/1w`，IB 等网关传了会明确报错）、`start`、`end`（不带时区按 **UTC** 解释，支持 `YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS` / ISO 带时区；缺省 end=当前 UTC）、`max_bars`（默认 2000，硬顶 8000；超出自动取近端并附 `_meta.truncated`；`_meta.interval_effective` 为实际生效周期） |
 | `get_contract` | 获取指定合约信息 | `vt_symbol` |
 | `get_all_contracts` | 获取所有已注册（已订阅）的合约信息 | 无 |
 | `search_vt_symbol` | 搜索合约的 vt_symbol（支持 IB 实时查询 + 本地文件）；返回 `vt_symbol`、`ticker`、`name`、`gateway`、`source` 等 | `query`（ticker / 名称 / conid，如 AAPL、苹果、265598）、`market`（可选 `IB`/`BINANCE`/`CTP`/`A`，默认全量；`IB` 时优先实时向网关查询确保 conid 最新） |
